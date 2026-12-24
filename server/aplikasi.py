@@ -1,408 +1,245 @@
-print("SERVER APP BERJALAN")
-#import firebase_admin
-from flask import Flask, request, jsonify, render_template, send_from_directory
-#from firebase_admin import credentials
-#from firebase_admin import messaging
-from flask_cors import CORS
-import time
-import os
-import json
-import pandas as pd
+"""Server Smart KUPIT (versi 2, selaras dengan firmware v2).
+
+Variabel lingkungan (atur di Railway):
+  ADMIN_TOKEN   wajib untuk POST /api/settings dan POST /api/reset-proteksi
+  DEVICE_KEY    kunci perangkat; jika diisi, ESP32 harus mengirim header X-Device-Key
+  OFFLINE_SECONDS  batas tanpa data sebelum ESP_OFFLINE (bawaan 25)
+  DATA_DIR      folder data (bawaan server/data). Disk Railway tanpa volume tidak permanen.
+"""
+import os, re, csv, json, time, hmac, threading
 from datetime import datetime
+from flask import Flask, request, jsonify, render_template, send_from_directory
+from flask_cors import CORS
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-
-app = Flask(
-    __name__,
-    template_folder=os.path.join(BASE_DIR, 'templates'),
-    static_folder=os.path.join(BASE_DIR, 'static')
-    
-)
+app = Flask(__name__, template_folder=os.path.join(BASE_DIR, 'templates'),
+            static_folder=os.path.join(BASE_DIR, 'static'))
 CORS(app)
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
-
-print("⚠ Firebase sementara dimatikan")
-# FILE CSV
-# =========================
-DATA_DIR = "data"
-CSV_FILE = os.path.join(DATA_DIR, "data.csv")
-TEST_DIR = os.path.join(DATA_DIR, "pengujian")
-
+DATA_DIR = os.environ.get('DATA_DIR', os.path.join(BASE_DIR, 'data'))
+CSV_FILE = os.path.join(DATA_DIR, 'data.csv')
+TEST_DIR = os.path.join(DATA_DIR, 'pengujian')
+SETTINGS_FILE = os.path.join(DATA_DIR, 'settings.json')
 os.makedirs(TEST_DIR, exist_ok=True)
 
-os.makedirs(DATA_DIR, exist_ok=True)
+OFFLINE_SECONDS = float(os.environ.get('OFFLINE_SECONDS', 25))
+CSV_FIELDS = ['timestamp', 'voltage', 'current', 'power', 'frequency', 'pf', 'kwh',
+              'status', 'deltaPower', 'deltaPowerRate', 'temporal', 'deviceCycling',
+              'relay', 'pln']
+VALID_STATUS = {'NO_LOAD', 'NORMAL', 'WARNING', 'HIGH_CONSUMPTION',
+                'HIGH_POWER_FAULT', 'SENSOR_ERROR', 'SHORT_CIRCUIT'}   # SHORT_CIRCUIT: kompatibilitas lama
+LIMITS = {'voltage': (0, 300), 'current': (0, 100), 'power': (0, 30000),
+          'frequency': (0, 70), 'pf': (0, 1.2), 'kwh': (0, 1e7)}
+WARN_MIN, WARN_MAX = 50, 850      # sama dengan firmware v2; 0 = pakai batas arus 3,2 A
 
-# buat csv jika belum ada
-if not os.path.exists(CSV_FILE):
-    df = pd.DataFrame(columns=[
-    "timestamp",
-    "voltage",
-    "current",
-    "power",
-    "frequency",
-    "pf",
-    "kwh",
-
-    "status",
-    "confidence",
-    
-    "deltaPower",
-    "deltaPowerRate",
-    "temporalStatus",
-
-    "cycleCount",
-    "deviceCycling",
-
-    "relay",
-    "pln"
-])
-    df.to_csv(CSV_FILE, index=False)
-# =========================
-# WAKTU TERAKHIR DATA
-# =========================
-last_update = 0
-
-# =========================
-# DATA REALTIME
-# =========================
-latest_data = {
-    "voltage": 0,
-    "current": 0,
-    "power": 0,
-    "frequency": 0,
-    "pf": 0,
-    "kwh": 0,
-
-    "status": "OFFLINE",
-    "confidence": 0,
-
-    "relay": False,
-    "pln": False,
-
-    "deltaPower": 0,
-    "deltaPowerRate": 0,
-    "temporal": "NORMAL",
-    "deviceCycling": False
-}
-# =========================
-# SETTINGS GLOBAL
-# =========================
-SETTINGS = {
-    "warnPower": 1000,
-    "highPower": 2200,
-    "shortPower": 3000
-}
+_lock = threading.Lock()
+last_update = 0.0
+latest_data = {}
+SETTINGS = {'warnPower': 0}
 RESET_PROTEKSI = False
-# =========================
-# HOME
-# =========================
+TOKENS = []
+
+
+def _load_settings():
+    try:
+        with open(SETTINGS_FILE, encoding='utf-8') as f:
+            w = float(json.load(f).get('warnPower', 0))
+        if w == 0 or WARN_MIN <= w <= WARN_MAX:
+            SETTINGS['warnPower'] = w
+    except Exception:
+        pass
+
+
+def _save_settings():
+    try:
+        with open(SETTINGS_FILE, 'w', encoding='utf-8') as f:
+            json.dump(SETTINGS, f)
+    except Exception as e:
+        print('Gagal menyimpan pengaturan:', e)
+
+
+_load_settings()
+
+
+def _same(a, b):
+    return bool(b) and hmac.compare_digest(a.encode(), b.encode())
+
+
+def device_ok():
+    key = os.environ.get('DEVICE_KEY', '')
+    return True if not key else _same(request.headers.get('X-Device-Key', ''), key)
+
+
+def admin_check():
+    """Mengembalikan None bila boleh; selain itu respons galat."""
+    tok = os.environ.get('ADMIN_TOKEN', '')
+    if not tok:
+        return jsonify(success=False, error='ADMIN_TOKEN belum diatur di server'), 503
+    if not _same(request.headers.get('X-Admin-Token', ''), tok):
+        return jsonify(success=False, error='Token admin salah'), 403
+    return None
+
+
+def append_csv(row):
+    with _lock:
+        if os.path.exists(CSV_FILE):
+            with open(CSV_FILE, encoding='utf-8', newline='') as f:
+                head = f.readline().strip().split(',')
+            if head != CSV_FIELDS:   # format lama: simpan terpisah, jangan dicampur
+                os.replace(CSV_FILE, CSV_FILE.replace('.csv', datetime.now().strftime('_lama_%Y%m%d_%H%M%S.csv')))
+        new = not os.path.exists(CSV_FILE)
+        with open(CSV_FILE, 'a', encoding='utf-8', newline='') as f:
+            w = csv.DictWriter(f, fieldnames=CSV_FIELDS)
+            if new:
+                w.writeheader()
+            w.writerow(row)
+
+
 @app.route('/')
+@app.route('/dashboard')
 def home():
     return render_template('index.html')
 
-# =========================
-# DASHBOARD
-# =========================
-@app.route('/dashboard')
-def dashboard():
-    return render_template('index.html')
 
-# =========================
-# API LATEST
-# =========================
 @app.route('/api/latest')
 def api_latest():
-    global latest_data, last_update
-
-    # ESP benar-benar offline
-    if time.time() - last_update > 10:
-
-        return jsonify({
-            "voltage": 0,
-            "current": 0,
-            "power": 0,
-            "frequency": 0,
-            "pf": 0,
-            "kwh": 0,
-            "status": "ESP_OFFLINE",
-            "relay": False,
-            "pln": False
-        })
-
-    # kalau data masih masuk
-    data = latest_data.copy()
-
-    # PLN mati tapi ESP masih online
-    if data.get("voltage", 0) < 10:
-        data["status"] = "PLN_OFFLINE"
-        data["pln"] = False
-    else:
-        data["pln"] = True
-
+    age = time.time() - last_update
+    if not latest_data or age > OFFLINE_SECONDS:
+        return jsonify(voltage=0, current=0, power=0, frequency=0, pf=0, kwh=0,
+                       status='ESP_OFFLINE', relay=False, pln=False)
+    data = dict(latest_data)
+    # Pembacaan sensor gagal tidak sama dengan PLN mati: jangan menimpa SENSOR_ERROR.
+    if data['status'] != 'SENSOR_ERROR':
+        if data['voltage'] < 10:
+            data['status'], data['pln'] = 'PLN_OFFLINE', False
+        else:
+            data['pln'] = True
+    data['ageSeconds'] = round(age, 1)
     return jsonify(data)
 
-# =========================
-# API UPDATE
-# =========================
+
 @app.route('/api/update', methods=['POST'])
 def api_update():
     global latest_data, last_update
-
+    if not device_ok():
+        return jsonify(success=False, error='Kunci perangkat salah'), 403
+    d = request.get_json(silent=True) or {}
     try:
-        data = request.json
-
-        print("📥 DATA MASUK:", data)
-        
-    
-        latest_data = {
-            "voltage": data.get("voltage", 0),
-            "current": data.get("current", 0),
-            "power": data.get("power", 0),
-            "frequency": data.get("frequency", 50),
-            "pf": data.get("pf", 0),
-            "kwh": data.get("kwh", 0),
-
-            "status": data.get("status", "NORMAL"),
-            "confidence": data.get("confidence", 0),
-
-            "relay": data.get("relay", True),
-            "pln": data.get("pln", True),
-
-            "deltaPower": data.get("deltaPower", 0),
-            "deltaPowerRate": data.get("deltaPowerRate", 0),
-            "temporal": data.get("temporal", "NORMAL"),
-            "deviceCycling": data.get("deviceCycling", False)
-        }
-
-        last_update = time.time()
-
-        # =========================
-        # SIMPAN CSV
-        # =========================
-        row = {
-            "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-            **latest_data
-        }
-
-        print("💾 MENYIMPAN CSV:", row)
-
-        pd.DataFrame([row]).to_csv(
-            CSV_FILE,
-            mode='a',
-            header=not os.path.exists(CSV_FILE),
-            index=False
-        )
-
-        print("✅ CSV BERHASIL DISIMPAN")
-
-        return jsonify({
-            "success": True,
-            "message": "Data updated",
-            "data": latest_data
-        })
-
+        row = {}
+        for k, (lo, hi) in LIMITS.items():
+            v = float(d.get(k, 50 if k == 'frequency' else 0))
+            if not lo <= v <= hi:
+                raise ValueError(f'{k} di luar rentang')
+            row[k] = v
+        status = str(d.get('status', 'NORMAL'))
+        if status not in VALID_STATUS:
+            raise ValueError('status tidak dikenal')
+        row.update(status=status,
+                   deltaPower=float(d.get('deltaPower', 0)),
+                   deltaPowerRate=float(d.get('deltaPowerRate', 0)),
+                   temporal=str(d.get('temporal', 'NORMAL'))[:32],
+                   deviceCycling=bool(d.get('deviceCycling', False)),
+                   relay=bool(d.get('relay', True)),
+                   pln=bool(d.get('pln', True)))
+    except (ValueError, TypeError) as e:
+        return jsonify(success=False, error=str(e)), 400
+    latest_data = row
+    last_update = time.time()
+    try:
+        append_csv({'timestamp': datetime.now().strftime('%Y-%m-%d %H:%M:%S'), **row})
     except Exception as e:
-        print("❌ ERROR:", str(e))
+        print('CSV gagal:', e)
+    return jsonify(success=True, data=row)
 
-        return jsonify({
-            "success": False,
-            "error": str(e)
-        }), 500
 
-# =========================
-# =========================
-# SAVE HASIL PENGUJIAN
-# =========================
-TEST_DIR = os.path.join(DATA_DIR, "pengujian")
-os.makedirs(TEST_DIR, exist_ok=True)
-# CEK CSV
-# =========================
 @app.route('/api/csv')
 def api_csv():
-
     try:
-        df = pd.read_csv(CSV_FILE)
-
-        return df.tail(20).to_json(
-            orient='records',
-            indent=2
-        )
-
+        with open(CSV_FILE, encoding='utf-8', newline='') as f:
+            rows = list(csv.DictReader(f))
+        return jsonify(rows[-20:])
     except Exception as e:
-        return jsonify({
-            "error": str(e)
-        })
+        return jsonify(error=str(e))
 
-# =========================
-# HEALTH
-# =========================
-# =========================
-# GET SETTINGS
-# =========================
+
 @app.route('/api/settings')
 def get_settings():
+    # highPower/shortPower hanya untuk mode simulasi dashboard; tidak dipakai firmware.
+    return jsonify(warnPower=SETTINGS['warnPower'], highPower=2200, shortPower=3000)
 
-    return jsonify(SETTINGS)
 
-
-# =========================
-# SAVE SETTINGS
-# =========================
 @app.route('/api/settings', methods=['POST'])
 def save_settings():
+    bad = admin_check()
+    if bad:
+        return bad
+    d = request.get_json(silent=True) or {}
+    try:
+        w = float(d.get('warnPower', 0))
+    except (TypeError, ValueError):
+        return jsonify(success=False, error='warnPower harus angka'), 400
+    if not (w == 0 or WARN_MIN <= w <= WARN_MAX):
+        return jsonify(success=False,
+                       error=f'warnPower harus 0 (bawaan 3,2 A) atau {WARN_MIN}-{WARN_MAX} W'), 400
+    SETTINGS['warnPower'] = w
+    _save_settings()
+    return jsonify(success=True, settings=SETTINGS)
 
-    global SETTINGS
 
-    data = request.json
-
-    SETTINGS["warnPower"] = data.get("warnPower", 1000)
-    SETTINGS["highPower"] = data.get("highPower", 2200)
-    SETTINGS["shortPower"] = data.get("shortPower", 3000)
-
-    print("SETTINGS UPDATE:", SETTINGS)
-
-    return jsonify({
-        "success": True,
-        "settings": SETTINGS
-    })
-# =========================
-# RESET PROTEKSI
-# =========================
 @app.route('/api/reset-proteksi', methods=['POST'])
 def reset_proteksi():
-
     global RESET_PROTEKSI
-
+    bad = admin_check()
+    if bad:
+        return bad
     RESET_PROTEKSI = True
+    print('Reset proteksi diminta', datetime.now().isoformat())
+    return jsonify(success=True)
 
-    print("🔄 RESET PROTEKSI DIMINTA")
 
-    return jsonify({
-        "success": True
-    })
-# =========================
-# CEK RESET PROTEKSI
-# =========================
 @app.route('/api/reset-proteksi')
 def get_reset_proteksi():
-
     global RESET_PROTEKSI
+    if not device_ok():
+        return jsonify(reset=False), 403
+    status, RESET_PROTEKSI = RESET_PROTEKSI, False
+    return jsonify(reset=status)
 
-    status = RESET_PROTEKSI
 
-    if RESET_PROTEKSI:
-        RESET_PROTEKSI = False
+@app.route('/api/save-pengujian', methods=['POST'])
+def save_pengujian():
+    import pandas as pd
+    d = request.get_json(silent=True) or {}
+    hasil = d.get('data', [])
+    if not isinstance(hasil, list) or not hasil or len(hasil) > 100000:
+        return jsonify(success=False, error='data kosong atau terlalu besar'), 400
+    nama = re.sub(r'[^A-Za-z0-9_-]', '_', str(d.get('namaAlat', 'Tanpa_Nama')))[:60] or 'Tanpa_Nama'
+    nama_file = f"{nama}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv"
+    try:
+        pd.DataFrame(hasil).to_csv(os.path.join(TEST_DIR, nama_file), index=False)
+    except Exception as e:
+        return jsonify(success=False, error=str(e)), 500
+    return jsonify(success=True, file=nama_file)
 
-    return jsonify({
-        "reset": status
-    })
+
+@app.route('/save-token', methods=['POST'])
+def save_token():
+    t = (request.get_json(silent=True) or {}).get('token')
+    if isinstance(t, str) and 0 < len(t) < 4096 and t not in TOKENS and len(TOKENS) < 100:
+        TOKENS.append(t)
+    return jsonify(success=True)
+
 
 @app.route('/health')
 def health():
-    return jsonify({
-        "status": "healthy"
-    })
+    return jsonify(status='healthy')
+
 
 @app.route('/firebase-messaging-sw.js')
 def firebase_sw():
-    return send_from_directory(
-        app.static_folder,
-        'firebase-messaging-sw.js',
-        mimetype='application/javascript'
-    )
+    return send_from_directory(app.static_folder, 'firebase-messaging-sw.js',
+                               mimetype='application/javascript')
 
-TOKENS = []
 
-@app.route("/save-token", methods=["POST"])
-def save_token():
-
-    try:
-        data = request.get_json()
-
-        token = data.get("token")
-
-        if token and token not in TOKENS:
-            TOKENS.append(token)
-
-            print("✅ TOKEN SAVED:", token)
-
-        return jsonify({
-            "success": True
-        })
-
-    except Exception as e:
-
-        return jsonify({
-            "error": str(e)
-        }), 500
-    
-# =========================
-# =========================
-# =========================
-# SAVE HASIL PENGUJIAN
-# =========================
-@app.route("/api/save-pengujian", methods=["POST"])
-def save_pengujian():
-
-    try:
-
-        data = request.get_json()
-
-        print("========== SAVE PENGUJIAN ==========")
-
-        nama_alat = data.get("namaAlat", "Tanpa_Nama")
-        hasil = data.get("data", [])
-
-        print("Nama alat :", nama_alat)
-        print("Jumlah data :", len(hasil))
-
-        if len(hasil) > 0:
-            print("Baris pertama :", hasil[0])
-
-        folder = os.path.join(DATA_DIR, "pengujian")
-        os.makedirs(folder, exist_ok=True)
-
-        nama_file = (
-            nama_alat.replace(" ", "_")
-            + "_"
-            + datetime.now().strftime("%Y%m%d_%H%M%S")
-            + ".csv"
-        )
-
-        file_path = os.path.join(folder, nama_file)
-
-        df = pd.DataFrame(hasil)
-
-        print(df.head())
-        print("Shape :", df.shape)
-
-        df.to_csv(file_path, index=False)
-
-        print("Disimpan ke :", file_path)
-        print("✅ HASIL PENGUJIAN DISIMPAN :", file_path)
-
-        return jsonify({
-            "success": True,
-            "file": nama_file
-        })
-
-    except Exception as e:
-
-        print("❌ SAVE ERROR :", e)
-
-        return jsonify({
-            "success": False,
-            "error": str(e)
-        }), 500
-# RUN
-# =========================
 if __name__ == '__main__':
-
-    port = int(os.environ.get("PORT", 5000))
-
-    app.run(
-        host='0.0.0.0',
-        port=port,
-        debug=False
-    )
+    app.run(host='0.0.0.0', port=int(os.environ.get('PORT', 5000)), debug=False)

@@ -3,6 +3,16 @@ let BASE_URL = 'https://web-production-68fcfe7a.up.railway.app';
 let POLL_INTERVAL = 5000;
 let isTicking = false;
 
+/* Token admin untuk reset dan pengaturan (disimpan hanya selama tab terbuka) */
+function adminHeaders() {
+  let t = sessionStorage.getItem('adminToken');
+  if (!t) {
+    t = prompt('Masukkan token admin:') || '';
+    if (t) sessionStorage.setItem('adminToken', t);
+  }
+  return { 'Content-Type': 'application/json', 'X-Admin-Token': t };
+}
+
 const CFG = {
   warnPower: 1000, highPower: 2200, shortPower: 3000,
   didtShort: 50, tw: 10, nmin: 3, don: 50, tfluk: 200
@@ -553,6 +563,14 @@ function cekStatus(data) {
                 showNotif("🚨 Hubung Singkat", "Relay diputus otomatis");
                 break;
 
+            case "HIGH_POWER_FAULT":
+                showNotif("🚨 Beban Lebih", "Beban lebih berkelanjutan; relay diputus");
+                break;
+
+            case "SENSOR_ERROR":
+                showNotif("⚠ Sensor Gagal", "Pembacaan sensor gagal; relay tidak diubah");
+                break;
+
             case "NORMAL":
                 showNotif("✅ Smart KUPIT", "Kondisi listrik kembali normal");
                 break;
@@ -723,7 +741,8 @@ function updateStatusBadge(data) {
 
   if (s === 'WARNING') badge.classList.add('warning');
   else if (s === 'HIGH_CONSUMPTION') badge.classList.add('high');
-  else if (s === 'SHORT_CIRCUIT') badge.classList.add('danger');
+  else if (s === 'SHORT_CIRCUIT' || s === 'HIGH_POWER_FAULT') badge.classList.add('danger');
+  else if (s === 'SENSOR_ERROR') badge.classList.add('warning');
   else if (s === 'CYCLING_DETECTED') badge.classList.add('warning');
   else if (s === 'ESP_OFFLINE') badge.classList.add('danger');
   else if (s === 'PLN_OFFLINE') badge.classList.add('warning');
@@ -884,6 +903,20 @@ function checkAlerts(data) {
       sendNotification(
         "🚨 Hubung Singkat",
         "Terdeteksi kemungkinan korsleting"
+      );
+      break;
+
+    case "HIGH_POWER_FAULT":
+      sendNotification(
+        "🚨 Beban Lebih",
+        `Beban lebih berkelanjutan (${data.power} W); relay diputus`
+      );
+      break;
+
+    case "SENSOR_ERROR":
+      sendNotification(
+        "⚠️ Sensor Gagal",
+        "Pembacaan sensor gagal; relay tidak diubah"
       );
       break;
 
@@ -1330,9 +1363,7 @@ async function saveSettings() {
 
     const res = await fetch(`${BASE_URL}/api/settings`, {
       method: "POST",
-      headers: {
-        "Content-Type": "application/json"
-      },
+      headers: adminHeaders(),
       body: JSON.stringify({
         warnPower: CFG.warnPower,
         highPower: CFG.highPower,
@@ -1343,6 +1374,12 @@ async function saveSettings() {
     const result = await res.json();
 
     console.log("SETTINGS SAVED:", result);
+
+    if (!result.success) {
+      if (res.status === 403) sessionStorage.removeItem('adminToken');
+      showToast(result.error || "Pengaturan ditolak server");
+      return;
+    }
 
     showToast("Pengaturan tersimpan ke server");
 
@@ -1835,7 +1872,7 @@ async function downloadPDF(namaAlat, data){
         let bg = COLOR.badgeNormalBg, tx = COLOR.badgeNormalText, label = status;
         if (status.includes("WARNING")) { bg = COLOR.badgeWarningBg; tx = COLOR.badgeWarningText; }
         else if (status.includes("HIGH")) { bg = COLOR.badgeHighBg; tx = COLOR.badgeHighText; }
-        else if (status.includes("SHORT")) { bg = COLOR.badgeDangerBg; tx = COLOR.badgeDangerText; }
+        else if (status.includes("SHORT") || status.includes("FAULT")) { bg = COLOR.badgeDangerBg; tx = COLOR.badgeDangerText; }
         const w = doc.getTextWidth(label) + 8;
         doc.setFillColor(...bg);
         doc.roundedRect(xPos, yPos - 4.6, w, 6.5, 1.5, 1.5, "F");
@@ -1906,7 +1943,7 @@ async function downloadPDF(namaAlat, data){
     const normal = data.filter(d=>d.status==="NORMAL").length;
     const warning = data.filter(d=>d.status==="WARNING").length;
     const high = data.filter(d=>d.status==="HIGH_CONSUMPTION").length;
-    const shortCircuit = data.filter(d=>d.status==="SHORT_CIRCUIT").length;
+    const shortCircuit = data.filter(d=>d.status==="SHORT_CIRCUIT" || d.status==="HIGH_POWER_FAULT").length;
     const normalCount = normal, warningCount = warning, highCount = high, shortCount = shortCircuit;
 
     const total = data.length;
@@ -1924,10 +1961,11 @@ async function downloadPDF(namaAlat, data){
     // RULE BASED ANALYSIS
     //------------------------------------------------
     let finalStatus = "NORMAL";
-    if (shortCount > 0) finalStatus = "SHORT CIRCUIT";
+    if (shortCount > 0) finalStatus = "HIGH POWER FAULT";
     else if (highCount > 0) finalStatus = "HIGH CONSUMPTION";
     else if (warningCount > 0) finalStatus = "WARNING";
-    const confidence = avgConfidence.toFixed(2) + "%";
+    const hasConfidence = confidenceList.some(c => c > 0);
+    const confidence = hasConfidence ? avgConfidence.toFixed(2) + "%" : "Tidak tersedia";
 
     //------------------------------------------------
     // TEMPORAL PATTERN ANALYSIS
@@ -1985,8 +2023,10 @@ async function downloadPDF(namaAlat, data){
         } else {
             bagian.push(`Tidak ditemukan fluktuasi daya abnormal (dP > ${CFG.tfluk} W) selama proses pengujian, menunjukkan kestabilan konsumsi daya yang baik.`);
         }
-        const kualitas = avgConfidence >= 80 ? "tinggi" : avgConfidence >= 60 ? "cukup baik" : "perlu ditingkatkan";
-        bagian.push(`Nilai confidence rata-rata sistem tercatat sebesar ${avgConfidence.toFixed(2)}% (rentang ${minConfidence.toFixed(2)}% – ${maxConfidence.toFixed(2)}%), menunjukkan tingkat keandalan deteksi yang ${kualitas}.`);
+        if (hasConfidence) {
+            const kualitas = avgConfidence >= 80 ? "tinggi" : avgConfidence >= 60 ? "cukup baik" : "perlu ditingkatkan";
+            bagian.push(`Nilai confidence rata-rata sistem tercatat sebesar ${avgConfidence.toFixed(2)}% (rentang ${minConfidence.toFixed(2)}% – ${maxConfidence.toFixed(2)}%), menunjukkan tingkat keandalan deteksi yang ${kualitas}.`);
+        }
 
         return bagian.join(" ");
     }
@@ -2356,14 +2396,15 @@ async function resetProteksi() {
     try {
 
         const res = await fetch(`${BASE_URL}/api/reset-proteksi`,{
-    method:"POST"
+    method:"POST",
+    headers: adminHeaders()
 })
 
         const data = await res.json();
 
         if (data.success) {
 
-            alert("✅ Reset proteksi berhasil dikirim");
+            alert("✅ Permintaan reset terkirim. ESP32 memeriksa maksimal tiap 30 detik.");
 
         } else {
 
@@ -2419,11 +2460,14 @@ function startPolling() {
     .then(res => res.json())
     .then(cfg => {
 
-        CFG.warnPower = cfg.warnPower;
+        // warnPower 0 = firmware memakai batas bawaan 3,2 A; jangan menimpa nilai simulasi.
+        if (cfg.warnPower > 0) {
+            CFG.warnPower = cfg.warnPower;
+            document.getElementById('cfgWarn').value = cfg.warnPower;
+        }
         CFG.highPower = cfg.highPower;
         CFG.shortPower = cfg.shortPower;
 
-        document.getElementById('cfgWarn').value = cfg.warnPower;
         document.getElementById('cfgHigh').value = cfg.highPower;
         document.getElementById('cfgShort').value = cfg.shortPower;
 

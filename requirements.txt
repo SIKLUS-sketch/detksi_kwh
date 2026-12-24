@@ -1,11 +1,4 @@
 flask
 gunicorn
 pandas
-numpy
-scikit-learn==1.7.2
-tensorflow
-joblib
 flask-cors
-requests
-matplotlib
-firebase-admin
